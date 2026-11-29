@@ -12,7 +12,8 @@
 #include <device_host_transport/nvshmem_common_ibgda.h>
 #include <non_abi/device/threadgroup/nvshmemi_common_device_defines.cuh>
 
-#ifndef NVSHMEM_VENDOR_MAJOR_VERSION
+#if !defined(EP_FORCE_LEGACY_RC_LAYOUT) && \
+    (!defined(NVSHMEM_VENDOR_MAJOR_VERSION) || !defined(NVSHMEM_VENDOR_MINOR_VERSION))
 #error "NVSHMEM version macros are required to select the IBGDA RC table layout"
 #endif
 
@@ -84,7 +85,7 @@ __device__ static __forceinline__ nvshmemi_ibgda_device_state_t* ibgda_get_state
 
 __device__ static __forceinline__ nvshmemi_ibgda_device_qp_t* ibgda_get_rc(int pe, int id) {
     auto state = ibgda_get_state();
-    const auto num_rc_per_pe = ibgda_get_state()->num_rc_per_pe;
+    const auto num_rc_per_pe = state->num_rc_per_pe;
     const auto num_qps = num_rc_per_pe * state->num_devices_initialized;
 #if !defined(EP_FORCE_LEGACY_RC_LAYOUT) && \
     (NVSHMEM_VENDOR_MAJOR_VERSION > 3 || (NVSHMEM_VENDOR_MAJOR_VERSION == 3 && NVSHMEM_VENDOR_MINOR_VERSION >= 5))
