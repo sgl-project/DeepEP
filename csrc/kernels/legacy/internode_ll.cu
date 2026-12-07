@@ -490,8 +490,22 @@ __global__ __launch_bounds__(1024, 1) void dispatch(void* packed_recv_x,
     } else if (warp_id == num_warps - 1) {
         EP_DEVICE_ASSERT(num_sms > 1);
         if (sm_id == 0) {
-            // The first SM is also responsible for checking QPs
-            EP_DEVICE_ASSERT(ibgda_get_state()->num_rc_per_pe >= num_local_experts);
+            // The first SM is also responsible for checking QPs. RC QPs are only
+            // needed for peers without a P2P mapping: every send/count path
+            // below prefers the P2P pointer. NVSHMEM >= 3.6 leaves
+            // num_rc_per_pe at 0 when its optional IBGDA transport fails to
+            // start (<= 3.5 left it unset, so this check passed by accident),
+            // which must not abort all-NVLink jobs such as a single B200 node.
+            // See deepseek-ai/DeepEP#774 and deepseek-ai/DeepEP#695.
+            bool needs_ibgda = false;
+            for (int dst_rank = 0; dst_rank < num_ranks; ++dst_rank) {
+                if (dst_rank != rank and
+                    nvshmemi_get_p2p_ptr(reinterpret_cast<uint64_t>(rdma_recv_count), rank, dst_rank) == 0) {
+                    needs_ibgda = true;
+                    break;
+                }
+            }
+            EP_DEVICE_ASSERT(not needs_ibgda or ibgda_get_state()->num_rc_per_pe >= num_local_experts);
 
             // The first SM is also responsible for cleaning the next buffer
             #pragma unroll
