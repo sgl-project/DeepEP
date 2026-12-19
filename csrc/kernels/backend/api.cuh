@@ -20,6 +20,7 @@
 #include <nccl.h>
 #include <nccl_device.h>
 
+#include "gin_unordered.hpp"
 #include "symmetric.hpp"
 #include "../../jit/no_ref.hpp"
 
@@ -88,6 +89,7 @@ public:
     int num_allocated_qps;
     bool use_unordered_hybrid_kernel;
     elastic::gin_alloc::GinResourceConfig gin_config_unordered = {};
+    elastic::UnorderedGinDevComm unordered_gin_dev_comm = {};
 
     // Buffer size
     int64_t num_gpu_bytes;

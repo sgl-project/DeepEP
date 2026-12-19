@@ -12,7 +12,8 @@
 // THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
 #include <deep_ep/common/comm_unordered.cuh>
-#include <deep_ep/common/compiled.cuh>
+#include <deep_ep/common/compiled_unordered.cuh>
+#include <deep_ep/common/diag_gin_unordered.cuh>
 #include <deep_ep/common/exception.cuh>
 #include <deep_ep/common/gin_resource_alloc_unordered.cuh>
 #include <deep_ep/common/layout.cuh>
@@ -103,6 +104,30 @@ __device__ __host__ __forceinline__ int sub_part_offset_at(const int& part_token
     }
 }
 
+// The same number of sub-parts in rising sizes: one token each, the rest split 1 : 2 : 4 ...,
+// so the first put of a full part leaves after about a third of its tokens instead of half.
+template <int kNumSubParts>
+__device__ __forceinline__ int rising_sub_part_size_at(const int& part_tokens, const int& sub) {
+    const int num_subs = num_sub_parts_at<kNumSubParts>(part_tokens);
+    const int spare = part_tokens - num_subs;
+    const int total = (1 << num_subs) - 1;
+    int assigned = 0, size = 0;
+    for (int s = 0; s < num_subs; ++ s) {
+        const int share = spare * (1 << s) / total;
+        assigned += share;
+        size = s == sub ? share : size;
+    }
+    return 1 + size + (sub == num_subs - 1 ? spare - assigned : 0);
+}
+
+template <int kNumSubParts>
+__device__ __forceinline__ int rising_sub_part_offset_at(const int& part_tokens, const int& sub) {
+    int off = 0;
+    for (int s = 0; s < sub; ++ s)
+        off += rising_sub_part_size_at<kNumSubParts>(part_tokens, s);
+    return off;
+}
+
 template <int kNumParts, int kBatchSize, int kNumMaxTokensPerChannel>
 __device__ __host__ __forceinline__ constexpr int part_size_at(const int& part) {
     constexpr int kFirst = kBatchSize / 3 > 4 ? kBatchSize / 3 : 4;
@@ -145,6 +170,7 @@ template <bool kDoCPUSync,
           int kNumExperts, int kNumTopk, int kExpertAlignment,
           int kNumQPs, int64_t kNumTimeoutCycles,
           int kNumGinSignals,
+          int kDebugChecks,
           int kNumScaleupRanksPerLane = math::constexpr_ceil_div(kNumScaleupRanks, 32),
           int kNumChannelsPerSM = kNumScaleoutWarps,
           int kNumChannels = kNumScaleoutWarps * kNumSMs,
@@ -206,7 +232,7 @@ hybrid_unordered_dispatch_impl(
     const auto rank_idx = scaleout_rank_idx * kNumScaleupRanks + scaleup_rank_idx;
 
     // Workspaces
-    const auto workspace_layout = layout::WorkspaceLayout(workspace, kNumScaleoutRanks, kNumScaleupRanks, kNumExperts);
+    const auto workspace_layout = layout::WorkspaceLayoutUnordered(workspace, kNumScaleoutRanks, kNumScaleupRanks, kNumExperts);
     const auto host_workspace_layout = layout::WorkspaceLayout(mapped_host_workspace, kNumScaleoutRanks, kNumScaleupRanks, kNumExperts);
 
     // The kernel uses a fixed space of dynamic shared memory (no static shared memory)
@@ -247,9 +273,15 @@ hybrid_unordered_dispatch_impl(
     const auto part_first_slot = [&](const int& part) {
         return part_offset_at<kNumParts, kBatchSize, kNumMaxTokensPerChannel>(part);
     };
+    // The first part rises only up to four nodes: beyond that a channel holds few tokens per destination,
+    // so the larger second sub-put becomes its largest put and lands last on the slowest channels.
+    constexpr bool kRisingFirstPart = kNumParts >= 2 and kNumScaleoutRanks <= 4 and
+        part_size_at<kNumParts, kBatchSize, kNumMaxTokensPerChannel>(0) == kBatchSize;
     // First slot of sub-part `sub_idx` within part `part_idx` (slots inside a sub-part are
     // filled contiguously from here; its in-band header lives in this slot's header word).
     const auto sub_slot = [&](const int& part_idx, const int& sub_idx) {
+        if (kRisingFirstPart and part_idx == 0)
+            return part_first_slot(0) + rising_sub_part_offset_at<kNumSubParts>(part_size(0), sub_idx);
         return part_first_slot(part_idx) +
             sub_part_offset_at<kNumSubParts>(part_size(part_idx), sub_idx);
     };
@@ -269,26 +301,97 @@ hybrid_unordered_dispatch_impl(
     auto scaleout_recv_buffer = layout::BufferLayoutUnordered<false>(
         scaleout_token_layout, kNumScaleoutRanks, kNumChannels * kNumSlotsPerChannel, scaleout_send_buffer.get_buffer_end_ptr());
 
-    // Zero the in-band headers of the remote sources before the entry barrier. The header words
-    // live in `buffer`, which the combine and other kernels also write between two dispatches, so
-    // they hold arbitrary data here. No remote sender writes them before it passes the barrier.
-    // The release fence orders the zeros before the barrier signal below, which is what lets the
-    // peers start putting into these slots. Nothing here reads what a peer wrote, so release is enough.
-    if (is_forward_warp and lane_idx < kNumScaleoutRanks and lane_idx != scaleout_rank_idx) {
-        const auto src_buffer = scaleout_recv_buffer
-            .get_channel_buffer<kNumSlotsPerChannel>(sm_idx * kNumChannelsPerSM + fwd_warp_idx)
-            .get_rank_buffer(lane_idx);
-        #pragma unroll
-        for (int k = 0; k < kNumParts; ++ k) {
-            for (int s = 0; s < num_sub_parts_at<kNumSubParts>(part_size(k)); ++ s)
-                *src_buffer.get_token_buffer(sub_slot(k, s)).get_hdr_ptr() = 0;
+    if constexpr (kNumScaleoutRanks > 1 and kNumScaleupRanks > 1 and kNumSMs < 2)
+        EP_DEVICE_ASSERT(kNumSMs >= 2 and "At least 2 SMs for a hybrid barrier");
+
+    if constexpr (kDebugChecks & kDebugCheckSyncDelay)
+        diag::sync_delay<diag::kSyncDelayDispatchEntry>(rank_idx);
+
+    // Flush the previous kernel's puts before this kernel writes `buffer`. Flush all the contexts, as
+    // the previous kernel can use a different QP count. SM 0 does not flush, as in the hybrid barrier:
+    // it runs the scale-up leg, and a flush on it delays that leg.
+    if (sm_idx > 0)
+        comm::unordered::flush_gin_contexts<(kNumSMs - 1) * (kNumThreads / 32), kNumTimeoutCycles>(
+            nccl_dev_comm, nccl_dev_comm.ginContextCount, (sm_idx - 1) * (kNumThreads / 32) + warp_idx);
+
+    // Debug check: the GIN signals must be in the expected state before the entry barrier
+    if constexpr (kDebugChecks & kDebugCheckTokenSync)
+        diag::check_gin_signals(nccl_dev_comm, sm_idx * kNumThreads + thread_idx, kNumSMs * kNumThreads);
+
+    // Close the entry flag before the grid sync, so no warp of this dispatch reads the previous dispatch's open value
+    if (sm_idx == 0 and thread_idx == 0)
+        *workspace_layout.get_dispatch_entry_flag_ptr() = 0;
+
+    // Each SM flushes only some of the contexts, and from here on the warps write `buffer` (header zeroing,
+    // token staging). Thus all the SMs must finish their flushes, and the check above, before any SM goes on.
+    cooperative_groups::this_grid().sync();
+
+    // The entry flag gates every write into a peer and every read of a header that a peer writes. One warp
+    // of SM 0 opens it once the headers are zeroed and both barriers are done. Meanwhile the other warps count,
+    // stage their tokens and copy the local ones.
+    constexpr int kEntryOpen = 1;
+    const auto entry_flag_ptr = workspace_layout.get_dispatch_entry_flag_ptr();
+    const auto wait_entry = [&]() {
+        comm::timeout_while<kNumTimeoutCycles>([&](const bool& is_last_check) {
+            if (ptx::ld_acquire_sys<int>(entry_flag_ptr) == kEntryOpen)
+                return true;
+            if (is_last_check and lane_idx == 0) {
+                printf("DeepEP hybrid dispatch (entry flag) timeout, scale-out: %d, scale-up: %d, "
+                       "sm: %d, warp: %d, flag: %d\n",
+                       scaleout_rank_idx, scaleup_rank_idx, sm_idx, warp_idx,
+                       ptx::ld_acquire_sys<int>(entry_flag_ptr));
+            }
+            return false;
+        });
+    };
+    // The first forward warp of SM 0 runs the entry, because forward warps have no work until the first tokens land
+    // and notify warps do not exist in cached mode. It sends the NVLink signal, runs the rail barrier and then waits on
+    // the NVLink peers, so the NVLink round trip overlaps the rail barrier, and then opens the flag.
+    if (sm_idx == 0 and fwd_warp_idx == 0) {
+        // The NVLink signal does not depend on the headers, so it goes out first
+        int nvlink_status = 0;
+        if constexpr (kNumScaleupRanks > 1) {
+            nvlink_status = comm::unordered::nvlink_barrier_warp_signal<kNumScaleupRanks>(gin, workspace_layout, lane_idx);
         }
-        ptx::fence_release_sys();
+
+        // Zero the in-band headers of the remote sources before the entry barrier. The header words
+        // live in `buffer`, which the combine and other kernels also write between two dispatches, so
+        // they hold arbitrary data here. No remote sender writes them before it passes the barrier.
+        // The release fence orders the zeros before the barrier signal below, which is what lets the
+        // peers start putting into these slots. Nothing here reads what a peer wrote, so release is enough.
+        if constexpr (kNumScaleoutRanks > 1) {
+            for (int i = lane_idx; i < kNumChannels * kNumScaleoutRanks; i += 32) {
+                const int src_rank = i % kNumScaleoutRanks;
+                if (src_rank == scaleout_rank_idx)
+                    continue;
+                const auto src_buffer = scaleout_recv_buffer
+                    .get_channel_buffer<kNumSlotsPerChannel>(i / kNumScaleoutRanks)
+                    .get_rank_buffer(src_rank);
+                #pragma unroll
+                for (int k = 0; k < kNumParts; ++ k) {
+                    for (int s = 0; s < num_sub_parts_at<kNumSubParts>(part_size(k)); ++ s)
+                        *src_buffer.get_token_buffer(sub_slot(k, s)).get_hdr_ptr() = 0;
+                }
+            }
+            ptx::fence_release_sys();
+            __syncwarp();
+            comm::unordered::gin_barrier_wo_local_sync<kNumScaleoutRanks, 1, 32, kNumQPs, kNumTimeoutCycles, ncclTeamTagRail,
+                                                       comm::kHybridDispatchTag0, false>(
+                gin.nccl_dev_comm, scaleout_rank_idx, scaleup_rank_idx, 0, lane_idx);
+        }
+
+        if constexpr (kNumScaleupRanks > 1) {
+            comm::unordered::nvlink_barrier_warp_wait<kNumScaleupRanks, kNumTimeoutCycles, comm::kHybridDispatchTag0>(
+                workspace_layout, scaleup_rank_idx, lane_idx, nvlink_status);
+        }
+        __syncwarp();
+        if (lane_idx == 0)
+            ptx::st_release_sys(entry_flag_ptr, kEntryOpen);
+        __syncwarp();
     }
 
-    comm::unordered::gpu_barrier<true, kNumScaleoutRanks, kNumScaleupRanks,
-                                 kNumSMs, kNumThreads, kNumQPs, kNumTimeoutCycles, comm::kHybridDispatchTag0, false, true, true>(
-        gin, workspace_layout, scaleout_rank_idx, scaleup_rank_idx, sm_idx, thread_idx);
+    if constexpr (kDebugChecks & kDebugCheckSyncDelay)
+        diag::sync_delay<diag::kSyncDelayDispatchAfterEntryBarrier>(rank_idx);
 
     // Init TMA for scale-out and forward warps
     ptx::arrival_phase phase = 0;
@@ -347,6 +450,9 @@ hybrid_unordered_dispatch_impl(
             // Wait all SMs' arrival
             #pragma unroll
             for (int i = thread_idx; i < kNumRanks + kNumExperts; i += kNumNotifyThreads) {
+                if constexpr (kDebugChecks & kDebugCheckSyncDelayWaits)
+                    diag::sync_delay<diag::kSyncDelayDispatchNotifyGPU>(rank_idx);
+
                 comm::timeout_while<kNumTimeoutCycles>([=](const bool& is_last_check) {
                     const auto status = ptx::ld_volatile<int64_t>(workspace_layout.get_notify_reduction_workspace_ptr() + i);
                     if ((status >> 32) == kNumSMs) {
@@ -369,6 +475,10 @@ hybrid_unordered_dispatch_impl(
                 });
             }
             ptx::named_barrier<kNumNotifyThreads>(kNotifyBarrierIndex);
+
+            // Each peer's dispatch reads and clears the count slots written below, so the peer must have left
+            // its previous dispatch
+            wait_entry();
 
             // Issue scaleout writes to peers
             EP_STATIC_ASSERT(kReuseSlotIndices or kNumScaleoutRanks <= kNumNotifyThreads,
@@ -395,6 +505,9 @@ hybrid_unordered_dispatch_impl(
                 for (int j = 0; j < kNumScaleoutRanks; ++ j) {
                     const auto ptr = get_ptr_func(j);
                     int decoded;
+                    if constexpr (kDebugChecks & kDebugCheckSyncDelayWaits)
+                        diag::sync_delay<diag::kSyncDelayDispatchNotifyScaleout>(rank_idx);
+
                     comm::timeout_while<kNumTimeoutCycles>([&](const bool& is_last_check){
                         decoded = math::encode_decode_positive(ptx::ld_acquire_sys<int>(ptr));
                         if (math::is_decoded_positive_ready(decoded))
@@ -460,6 +573,9 @@ hybrid_unordered_dispatch_impl(
             // NOTES: here we only care the prefix sum by scale-up peers (used for later epilogue), not all ranks
             EP_STATIC_ASSERT(kNumNotifyWarps == 0 or kNumScaleupRanks + kNumExpertsPerRank <= kNumNotifyWarps * 32,
                              "Insufficient notify threads");
+            if constexpr (kDebugChecks & kDebugCheckSyncDelayWaits)
+                diag::sync_delay<diag::kSyncDelayDispatchNotifyScaleup>(rank_idx);
+
             comm::timeout_while<kNumTimeoutCycles>(thread_idx < kNumScaleupRanks + kNumExpertsPerRank,
                 [&](const bool& is_last_check) {
                 const auto status = ptx::ld_volatile<int64_t>(workspace_layout.get_scaleup_rank_expert_count_ptr<false>() + thread_idx);
@@ -525,8 +641,6 @@ hybrid_unordered_dispatch_impl(
                 // Exclusive prefix sum for later expanding
                 do_psum(expert_count, psum_num_recv_tokens_per_expert, kNumExpertsPerRank, 1);
             }
-
-            comm::unordered::flush_with_timeout<kNumTimeoutCycles>(gin.gin, ncclCoopWarp());
         }
     } else if (warp_idx < kNumNotifyWarps + kNumScaleoutWarps) {
         const int scaleout_warp_idx = warp_idx - kNumNotifyWarps;
@@ -547,8 +661,12 @@ hybrid_unordered_dispatch_impl(
         int coalesce_flushed = 0;
         int stored_flushed_parts = 0;
         int stored_flushed_subs = 0;
+        bool entry_open = false;
+        const bool is_remote_dst = lane_idx < kNumScaleoutRanks and lane_idx != scaleout_rank_idx;
         const auto cur_sub_size = [&]() {
             const int p = stored_flushed_parts < kNumParts ? stored_flushed_parts : kNumParts - 1;
+            if (kRisingFirstPart and p == 0)
+                return rising_sub_part_size_at<kNumSubParts>(part_size(0), stored_flushed_subs);
             return sub_part_size_at<kNumSubParts>(part_size(p), stored_flushed_subs);
         };
         const auto is_last_sub_put = [&]() {
@@ -557,7 +675,7 @@ hybrid_unordered_dispatch_impl(
             return stored_flushed_subs + 1 >=
                 num_sub_parts_at<kNumSubParts>(part_size(kNumParts - 1));
         };
-        const auto flush_part = [&](const int& up_to, const bool& is_final) {
+        const auto flush_part = [&](const int& up_to, const bool& is_final) __attribute__((always_inline)) {
             if (lane_idx >= kNumScaleoutRanks or lane_idx == scaleout_rank_idx)
                 return;
             const int part_idx = stored_flushed_parts;
@@ -581,6 +699,13 @@ hybrid_unordered_dispatch_impl(
             } else {
                 stored_flushed_subs = sub_idx + 1;
             }
+        };
+        // A put carries one sub-part, because each sub-part has its own header slot and counts once on its
+        // part's signal. So the tokens staged before the entry opens leave as several puts, not one.
+        const auto flush_full_sub_parts = [&]() __attribute__((always_inline)) {
+            while (is_remote_dst and stored_flushed_parts < kNumParts and
+                   stored_scaleout_tail >= coalesce_flushed + cur_sub_size())
+                flush_part(coalesce_flushed + cur_sub_size(), /*is_final=*/is_last_sub_put());
         };
         const auto update_scaleout_tail = [&](const bool& finish_flag = false) {
             if (lane_idx == scaleout_rank_idx and
@@ -764,14 +889,14 @@ hybrid_unordered_dispatch_impl(
                 auto send_ch = scaleout_send_buffer.get_rank_buffer(stored_dst_scaleout_rank_idx)
                                    .get_channel_buffer<kNumSlotsPerChannel>(channel_idx);
                 ptx::tma_store_1d(send_ch.get_token_buffer(stored_dst_slot_idx).get_base_ptr(),
-                                  tma_buffer.get_base_ptr(), tma_buffer.get_num_bytes<false>());
+                                  tma_buffer.get_base_ptr(), scaleout_token_layout.get_num_bytes<false>());
             }
             __syncwarp();
 
             // Local rank can be bypassed
             if (stored_dst_slot_idx >= 0 and stored_dst_scaleout_rank_idx == scaleout_rank_idx) {
                 ptx::tma_store_1d(scaleout_recv_buffer.get_token_buffer(stored_dst_slot_idx).get_base_ptr(),
-                                  tma_buffer.get_base_ptr(), tma_buffer.get_num_bytes<false>());
+                                  tma_buffer.get_base_ptr(), scaleout_token_layout.get_num_bytes<false>());
             }
             ptx::tma_store_commit();
             ptx::tma_store_wait();
@@ -780,16 +905,23 @@ hybrid_unordered_dispatch_impl(
             // Preload the next token (overlapping with the scale-out put issues)
             preload_next_token(token_idx + kNumChannels);
 
-            if (stored_flushed_parts < kNumParts and
-                stored_scaleout_tail >= coalesce_flushed + cur_sub_size()) {
-                flush_part(stored_scaleout_tail, /*is_final=*/is_last_sub_put());
+            // Puts into a peer wait for the entry flag. Lane 0's read decides for the whole warp
+            if (not entry_open) {
+                const int flag = lane_idx == 0 ? ptx::ld_acquire_sys<int>(entry_flag_ptr) : 0;
+                entry_open = ptx::exchange(flag, 0) == kEntryOpen;
             }
+            if (entry_open)
+                flush_full_sub_parts();
             __syncwarp();
 
             // Issue scale-out tail update
             update_scaleout_tail();
         }
 
+        // The entry barrier no longer orders the TMA stores above. That is safe only because the combine
+        // does not load them over NVLink.
+        wait_entry();
+        flush_full_sub_parts();
         if (stored_scaleout_tail > coalesce_flushed) {
             flush_part(stored_scaleout_tail, /*is_final=*/true);
         } else if (stored_flushed_parts < kNumParts) {
@@ -799,13 +931,14 @@ hybrid_unordered_dispatch_impl(
 
         // Flush unflushed tails
         update_scaleout_tail(true);
-
-        comm::unordered::flush_with_timeout<kNumTimeoutCycles>(gin.gin, ncclCoopWarp());
-
     } else {
         const int forward_warp_idx = warp_idx - (kNumNotifyWarps + kNumScaleoutWarps);
         const int channel_idx = sm_idx * kNumChannelsPerSM + forward_warp_idx;
         int64_t rx_part_base[kNumParts];
+        // Before the flag opens, the remote sources' headers may hold old data and the NVLink peers may not
+        // have entered. With one QP the part signals share context 0 with the rail barrier, so the
+        // shadows are read after it as well
+        wait_entry();
         #pragma unroll
         for (int p = 0; p < kNumParts; ++ p)
             rx_part_base[p] = static_cast<int64_t>(*gin.gin.getSignalShadowPtr(part_signal_id(p)));
@@ -834,9 +967,10 @@ hybrid_unordered_dispatch_impl(
 
         // Forward tokens from scale-out ranks
         EP_STATIC_ASSERT(kNumScaleoutRanks <= 32, "Too many scale-out ranks");
-        int num_tokens_processed = 0;
+        constexpr int kForwardListTop = kNumScaleoutRanks * kNumMaxTokensPerChannel;
+        int num_tokens_processed = 0, num_local_processed = 0;
         int stored_scaleout_old_tail_idx = 0;
-        int stored_scaleup_send_counters[kNumScaleupRanksPerLane] = {};
+        int stored_scaleup_remote_counters[kNumScaleupRanksPerLane] = {}, stored_scaleup_local_counters[kNumScaleupRanksPerLane] = {};
         int stored_finish_flag = lane_idx >= kNumScaleoutRanks;
         int stored_scaleout_tail_idx = 0;
         int recv_scaleout_rank_idx = channel_idx % kNumScaleoutRanks;
@@ -850,6 +984,9 @@ hybrid_unordered_dispatch_impl(
             const auto offset = (recv_scaleout_rank_idx + 1) % kNumScaleoutRanks;
             const auto hi_mask = (wip_mask >> offset) << offset;
             recv_scaleout_rank_idx = hi_mask ? ptx::ffs(hi_mask) : ptx::ffs(wip_mask);
+
+            if constexpr (kDebugChecks & kDebugCheckSyncDelayWaits)
+                diag::sync_delay<diag::kSyncDelayDispatchForward>(rank_idx);
 
             // Wait for this rank to have data (or finish)
             comm::timeout_while<kNumTimeoutCycles>([&](const bool& is_last_check) {
@@ -958,6 +1095,7 @@ hybrid_unordered_dispatch_impl(
                 stored_scaleout_old_tail_idx = end_slot_idx;
 
             const auto recv_buffer = scaleout_recv_buffer.get_rank_buffer(recv_scaleout_rank_idx);
+            const bool is_local = recv_scaleout_rank_idx == scaleout_rank_idx;
 
             const layout::TokenLayout fwd_bufs[2] = {tma_buffer, tma_buffer_alt};
             ptx::mbarrier* const fwd_mbs[2] = {mbarrier_ptr, mbarrier_ptr_alt};
@@ -966,8 +1104,8 @@ hybrid_unordered_dispatch_impl(
                 const auto tb = recv_buffer.get_token_buffer(slot);
                 if (ptx::elect_one_sync()) {
                     ptx::tma_load_1d(fwd_bufs[b].get_base_ptr(), tb.get_base_ptr(),
-                                     fwd_mbs[b], token_layout.get_num_bytes<false>());
-                    ptx::mbarrier_arrive_and_set_tx(fwd_mbs[b], token_layout.get_num_bytes<false>());
+                                     fwd_mbs[b], scaleout_token_layout.get_num_bytes<false>());
+                    ptx::mbarrier_arrive_and_set_tx(fwd_mbs[b], scaleout_token_layout.get_num_bytes<false>());
                 }
                 __syncwarp();
             };
@@ -1019,7 +1157,8 @@ hybrid_unordered_dispatch_impl(
                     const auto src_lane_idx = stored_dst_scaleup_rank_idx - j * 32;
                     const bool valid = 0 <= src_lane_idx and src_lane_idx < 32;
                     const auto exchanged = ptx::exchange(
-                        stored_scaleup_send_counters[j], valid ? src_lane_idx : 0);
+                        is_local ? kForwardListTop - stored_scaleup_local_counters[j] : stored_scaleup_remote_counters[j],
+                        valid ? src_lane_idx : 0);
                     linked_list_idx = valid ? exchanged : linked_list_idx;
                 }
                 if (not kReuseSlotIndices and lane_idx < kNumTopk) {
@@ -1060,13 +1199,14 @@ hybrid_unordered_dispatch_impl(
                     (mask_t(1) << stored_dst_scaleup_rank_idx) : mask_t(0));
                 #pragma unroll
                 for (int j = 0; j < kNumScaleupRanksPerLane; ++ j)
-                    stored_scaleup_send_counters[j] += (scaleup_send_mask >> (j * 32 + lane_idx)) & 1;
+                    (is_local ? stored_scaleup_local_counters[j] : stored_scaleup_remote_counters[j]) +=
+                        (scaleup_send_mask >> (j * 32 + lane_idx)) & 1;
 
                 // Record metadata at forward
                 if constexpr (not kReuseSlotIndices) {
                     EP_STATIC_ASSERT(kNumTopk <= 32, "Invalid number of selections");
                     const auto metadata_ptr = token_metadata_at_forward +
-                        num_tokens_processed * kNumForwardMetadataDims;
+                        (is_local ? kForwardListTop - num_local_processed : num_tokens_processed) * kNumForwardMetadataDims;
 
                     // Source token index and last token index flag
                     if (ptx::elect_one_sync()) {
@@ -1081,14 +1221,16 @@ hybrid_unordered_dispatch_impl(
                         dst_slot_idx_ptr[lane_idx] = stored_dst_slot_idx;
                     }
                 }
-                num_tokens_processed += 1;
+                (is_local ? num_local_processed : num_tokens_processed) += 1;
                 __syncwarp();
             }
         }
 
         // Assign the source token index part of the metadata into `-1` as an ending mark
-        if (not kReuseSlotIndices and ptx::elect_one_sync())
+        if (not kReuseSlotIndices and ptx::elect_one_sync()) {
             token_metadata_at_forward[num_tokens_processed * kNumForwardMetadataDims] = -1;
+            token_metadata_at_forward[(kForwardListTop - num_local_processed) * kNumForwardMetadataDims] = -1;
+        }
         __syncwarp();
 
         // Update linked list's ending position
@@ -1099,7 +1241,7 @@ hybrid_unordered_dispatch_impl(
                 if (const auto j = i * 32 + lane_idx; i < (kNumScaleupRanksPerLane - 1) or j < kNumScaleupRanks) {
                     ptx::st_relaxed_sys(
                         gin.get_sym_ptr<ncclTeamTagLsa>(tail_ptr, j),
-                        transform_linked_list_idx(stored_scaleup_send_counters[i]));
+                        layout::pack_forward_fifo_tails<kForwardListTop>(stored_scaleup_remote_counters[i], stored_scaleup_local_counters[i]));
                 }
             }
         }
@@ -1114,6 +1256,9 @@ hybrid_unordered_dispatch_impl(
                                                             : 0;
             const int expected_k = ptx::reduce_add(my_subs_k);
             if (lane_idx == k and expected_k > 0) {
+                if constexpr (kDebugChecks & kDebugCheckSyncDelayWaits)
+                    diag::sync_delay<diag::kSyncDelayDispatchDrain>(rank_idx);
+
                 comm::timeout_while<kNumTimeoutCycles>([&](const bool& is_last_check) {
                     const int64_t landed =
                         comm::unordered::signal_delta(gin.gin.readSignal(part_signal_id(k)), rx_part_base[k]);
@@ -1136,6 +1281,9 @@ hybrid_unordered_dispatch_impl(
             *workspace_layout.get_scaleout_channel_signaled_tail_ptr(channel_idx, lane_idx) = 0;
         __syncwarp();
     }
+
+    if constexpr (kDebugChecks & kDebugCheckSyncDelay)
+        diag::sync_delay<diag::kSyncDelayDispatchExit>(rank_idx);
 
     // Scale-up barrier to ensure data arrival
     // As scale-out tokens have already been consumed by forwarders, no need to do scale-out barrier again

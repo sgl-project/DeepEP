@@ -33,8 +33,8 @@ namespace deep_ep::elastic::layout {
 // Maximum number of token parts per scale-out channel in the unordered dispatch
 static constexpr int kNumMaxParts = 64;
 
-// Scale-out token of the unordered hybrid kernels: the regular token layout followed by an
-// 8-byte in-band header, placed after the metadata at the next 8-byte boundary.
+// Scale-out token of the unordered hybrid kernels: the regular token layout without the linked-list
+// region, followed by an 8-byte in-band header at the next 8-byte boundary.
 struct TokenLayoutUnordered : TokenLayout {
     static constexpr int kHdrBytes = sizeof(int64_t);
 
@@ -42,7 +42,8 @@ struct TokenLayoutUnordered : TokenLayout {
     TokenLayoutUnordered(const int& num_hidden_bytes, const int& num_sf_bytes,
                          const int& num_topk, const bool& with_metadata, void* base = nullptr) :
         TokenLayout(num_hidden_bytes, num_sf_bytes, num_topk, with_metadata, base) {
-        num_metadata_bytes = math::align<int>(num_metadata_bytes, sizeof(int64_t)) + kHdrBytes;
+        const int num_content_bytes = num_topk * (sizeof(int) + sizeof(float)) + (with_metadata ? sizeof(int) : 0);
+        num_metadata_bytes = math::align<int>(num_content_bytes, sizeof(int64_t)) + kHdrBytes;
     }
 
     __forceinline__ __device__ __host__ int64_t* get_hdr_ptr() const {
@@ -82,6 +83,50 @@ struct BufferLayoutUnordered : BufferLayout<kWithMBarrier> {
         return TokenLayoutUnordered(token_layout.num_hidden_bytes, token_layout.num_sf_bytes,
                                    token_layout.num_topk, token_layout.with_metadata,
                                    base_t::get_token_buffer(token_idx, global).get_base_ptr());
+    }
+};
+
+// Tail word of a channel's per-peer forward list when the unordered dispatch records two FIFOs
+// (an ordered-dispatch tail is a plain non-negative list index):
+//   bit 31       tag
+//   bits 30..16  number of local tokens, recorded from the list top downward
+//   bits 15..0   number of remote tokens, recorded from entry 0 upward
+constexpr unsigned kForwardFifoTag = 0x80000000u;
+constexpr int kForwardFifoRemoteMask = 0xffff;
+constexpr int kForwardFifoLocalShift = 16;
+constexpr int kForwardFifoLocalMask = 0x7fff;
+
+template <int kForwardListTop>
+__forceinline__ __device__ __host__ int pack_forward_fifo_tails(const int& num_remote, const int& num_local) {
+    EP_STATIC_ASSERT(kForwardListTop <= kForwardFifoLocalMask, "The FIFO lengths must fit in 15 bits");
+    return static_cast<int>(kForwardFifoTag | static_cast<unsigned>(num_remote) |
+                            (static_cast<unsigned>(num_local) << kForwardFifoLocalShift));
+}
+
+__forceinline__ __device__ __host__ bool is_forward_fifo_tails(const int& tail) {
+    return tail < 0;
+}
+
+__forceinline__ __device__ __host__ int forward_fifo_num_remote(const int& tail) {
+    return tail & kForwardFifoRemoteMask;
+}
+
+__forceinline__ __device__ __host__ int forward_fifo_num_local(const int& tail) {
+    return (tail >> kForwardFifoLocalShift) & kForwardFifoLocalMask;
+}
+
+// `WorkspaceLayout` followed by the unordered dispatch's entry flag
+struct WorkspaceLayoutUnordered : WorkspaceLayout {
+    static constexpr int64_t kNumEntryFlagBytes = 16;
+
+    using WorkspaceLayout::WorkspaceLayout;
+
+    static int64_t get_num_bytes() {
+        return WorkspaceLayout::get_num_bytes() + kNumEntryFlagBytes;
+    }
+
+    __forceinline__ __device__ __host__ int* get_dispatch_entry_flag_ptr() const {
+        return get_agrs_session_signal_ptr(0) + kNumMaxRanks;
     }
 };
 

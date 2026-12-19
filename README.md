@@ -356,8 +356,12 @@ The library provides some environment variables, which may be useful:
     - `EP_JIT_DUMP_SASS`: `0` or `1`, dump SASS output, `0` by default
 - Debug and profiling
     - `EP_GIN_GDAKI_DEBUG`: `0` or `1`, enable NCCL Gin GDAKI debugging output, `0` by default
-    - `EP_DEBUG_CHECKS`: debug checks compiled into the kernels, off when unset or `0`. `1` or `all` turns on every check, a comma-separated list of the names below turns on single checks
+    - `EP_DEBUG_CHECKS`: debug checks compiled into the kernels, off when unset or `0`. `1` or `all` turns on every check except `sync_delay` and `sync_delay_waits`, a comma-separated list of the names below turns on single checks. The checks are checks of the unordered kernels, and `EP_HYBRID_KERNEL=ordered` does not read this variable
         - `queue`: after a network wait of the unordered kernels times out, a short timed flush of the waiting warp's GIN context prints whether this rank's NIC had completed every write posted on it (`NIC drained: 1`) or still held some (`0`). GIN flush timeouts then also print the context id and wait one second before trapping
+        - `token_integrity`: checks that each dispatched and combined token is valid. It runs only with `EP_HYBRID_KERNEL=unordered` on a buffer with `allow_hybrid_mode`. The check is best effort. It adds a few percent to the dispatch and combine time, so use it only when you debug
+        - `token_sync`: checks that the synchronization resources of DeepEP are in the expected state, and stops with an error if one is not. It adds a small amount of latency, so use it only when you debug
+        - `sync_delay`: makes a random subset of the ranks of the unordered kernels wait up to about 1 ms at the kernel entry, after the entry barrier and before the dispatch's exit barrier, to test that a late rank does not change the result. It makes calls slower and changes their timing, so `1` and `all` leave it off. Set it by name, and use it only in tests
+        - `sync_delay_waits`: the same wait before each timed wait that the unordered dispatch (five) and combine (three) run after their entry barrier, to test that a late step of a rank does not change the result. The entry flush and the barriers have no such point. `1` and `all` leave it off as well. Set it by name, and use it only in tests
     - `EP_USE_NVIDIA_TOOLS`: `0` or `1`, skip internal profiling when running under external NVIDIA tools, `0` by default
     - `EP_DISABLE_BARRIER_PROFILING`: `0` or `1`, disable barrier-based communication profiling in benchmarks, `0` by default
 - Build
@@ -404,7 +408,7 @@ sudo mlxconfig -y -d mlx5_$i set PCI_ATOMIC_MODE=4
 
 ## Hybrid kernel variants (ordered and unordered)
 
-`EP_HYBRID_KERNEL` selects the hybrid (scale-out) dispatch and combine kernels and the preparation around them. Direct mode is not affected by this setting.
+`EP_HYBRID_KERNEL` selects the hybrid (scale-out) dispatch and combine kernels and the preparation around them. Direct mode runs the same kernels with either setting. The setting also decides when a buffer inside a single NVLink domain requests GIN: with `ordered` whenever it has more than one rank, and with `unordered` only when PP or Engram is used.
 
 - `EP_HYBRID_KERNEL=ordered` (default). Assumes the network delivers data in order, and is built around NCCL GIN strong signals.
 - `EP_HYBRID_KERNEL=unordered`. Makes no assumption about delivery order, and is built around NCCL GIN weak signals. Requires NCCL 2.31.2 or later.

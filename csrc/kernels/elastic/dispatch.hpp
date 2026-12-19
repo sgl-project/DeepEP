@@ -105,6 +105,8 @@ public:
                 args.num_qps, args.num_timeout_cycles,
                 args.unordered->gin_indexed_signals_cnt);
         }
+        if (use_unordered_hybrid_kernel() and args.num_scaleout_ranks > 1)
+            func_name = append_unordered_debug_checks(func_name, args.unordered);
 
         return fmt::format(R"(
 #include <deep_ep/impls/{}.cuh>

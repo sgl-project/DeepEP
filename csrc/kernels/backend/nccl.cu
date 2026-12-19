@@ -97,6 +97,10 @@ NCCLSymmetricMemoryContext::NCCLSymmetricMemoryContext(const int64_t& nccl_comm,
     ncclCommProperties props = NCCL_COMM_PROPERTIES_INITIALIZER;
     NCCL_CHECK(ncclCommQueryProperties(comm, &props));
     ncclDevCommRequirements_t reqs = NCCL_DEV_COMM_REQUIREMENTS_INITIALIZER;
+    // The unordered kernels request GIN only when a peer is unreachable over NVLink. The rail team size is
+    // that test in both modes: hybrid sets `num_scaleup_ranks = num_nvl_ranks`, and direct has
+    // `num_ranks = num_nvl_ranks * num_rail_ranks`
+    if (not elastic::use_unordered_hybrid_kernel() or ncclTeamRail(comm).nRanks > 1)
     if (num_ranks > 1 and get_env("EP_DISABLE_GIN", 0) == 0) {
         EP_HOST_ASSERT(
             (allow_hybrid_mode ? props.railedGinType : props.ginType) != NCCL_GIN_TYPE_NONE and
@@ -113,7 +117,7 @@ NCCLSymmetricMemoryContext::NCCLSymmetricMemoryContext(const int64_t& nccl_comm,
     }
     if (use_unordered_hybrid_kernel) {
         gin_config_unordered = elastic::configure_unordered_gin(comm, reqs, num_ranks,
-                                                                num_ranks > 1 and get_env("EP_DISABLE_GIN", 0) == 0,
+                                                                ncclTeamRail(comm).nRanks > 1 and get_env("EP_DISABLE_GIN", 0) == 0,
                                                                 this->num_allocated_qps);
     }
 #if NCCL_VERSION_CODE >= NCCL_VERSION(2, 31, 0)
@@ -125,6 +129,8 @@ NCCLSymmetricMemoryContext::NCCLSymmetricMemoryContext(const int64_t& nccl_comm,
 #endif
     EP_HOST_ASSERT(dev_comm.ptr != nullptr);
     NCCL_CHECK(ncclDevCommCreate(comm, &reqs, static_cast<ncclDevComm_t*>(dev_comm.ptr)));
+    if (elastic::use_unordered_hybrid_kernel())
+        unordered_gin_dev_comm = {ncclTeamRail(comm).nRanks > 1 ? dev_comm : jit::NoRefPtr(), allow_hybrid_mode, sl_idx};
 
     // Now we know the NVLink domain size
     ncclTeam_t lsaTeam = ncclTeamLsa(comm);
@@ -175,6 +181,9 @@ void NCCLSymmetricMemoryContext::finalize() {
     // Deregister window
     NCCL_CHECK(ncclCommWindowDeregister(comm, window));
     symmetric_memory.reset();
+
+    if (elastic::use_unordered_hybrid_kernel())
+        elastic::destroy_unordered_gin_dev_comm(*this);
 
     // Destroy device communicator
     NCCL_CHECK(ncclDevCommDestroy(comm, static_cast<ncclDevComm_t*>(dev_comm.ptr)));

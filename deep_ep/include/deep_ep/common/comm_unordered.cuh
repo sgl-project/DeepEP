@@ -16,10 +16,23 @@
 #include <nccl_device.h>
 
 #include <deep_ep/common/comm.cuh>
+#include <deep_ep/common/compiled_unordered.cuh>
 #include <deep_ep/common/qp_mapping_unordered.cuh>
 
 // Channel-to-QP mapping and GIN barrier for the unordered hybrid kernels
 namespace deep_ep::elastic::comm::unordered {
+
+// NCCL_VERSION_CODE of the NCCL the kernel runs on: the JIT passes it from `ncclGetVersion()`
+// (csrc/jit/compiler.hpp); a compile without the JIT falls back to the header's own version.
+#ifndef EP_NCCL_RUNTIME_VERSION
+#define EP_NCCL_RUNTIME_VERSION NCCL_VERSION_CODE
+#endif
+
+// Thread-exclusive GIN handles (NCCL_GIN_RESOURCE_SHARING_THREAD) need the thread-exclusive Put of
+// NVIDIA/nccl ad35c997, first released in 2.32.6. An older NCCL runs a THREAD handle down the
+// GPU-shared path, which is slower than CTA on a QP one SM owns, so such a handle keeps the mapped
+// mode there.
+inline constexpr bool kNcclHasThreadPut = EP_NCCL_RUNTIME_VERSION >= NCCL_VERSION(2, 32, 6);
 
 // A signal can be backed by a counter this many bits wide, so it wraps while the shadow it is
 // compared against keeps counting. Conservative: it must not exceed the narrowest counter any
@@ -51,6 +64,14 @@ __device__ __forceinline__ void flush_with_timeout(const gin_t& gin, const coop_
         }
         ptx::trap();
     }
+}
+
+// Flush the Gin contexts [0, num_contexts), one warp per context, spread over `kNumWorkers` warps
+template <int kNumWorkers, int64_t kNumTimeoutCycles>
+__device__ __forceinline__ void flush_gin_contexts(const ncclDevComm_t& nccl_dev_comm,
+                                                   const int& num_contexts, const int& worker_idx) {
+    for (int i = worker_idx; i < num_contexts; i += kNumWorkers)
+        flush_with_timeout<kNumTimeoutCycles>(ncclGin(nccl_dev_comm, i), ncclCoopWarp());
 }
 
 // With the `queue` check on, a timed flush after a network-wait timeout tells whether this rank's NIC still
@@ -109,6 +130,16 @@ __device__ __forceinline__ std::pair<int, ncclGinResourceSharingMode> get_qp_mod
         return {qp_idx, kSharingGrid};
 }
 
+// QP and sharing mode for one lane that posts every put of its SM, on the SM's first channel's QP.
+// On a QP the SM owns (CTA in `get_qp_mode`) the handle is thread-exclusive where the NCCL has the
+// thread-exclusive put, and on a QP shared across SMs it keeps the GPU-shared mode.
+template <int kNumSMs, int kNumQPs, int kNumChannelsPerSM, bool kWithNotifyWarps = false>
+__device__ __forceinline__ std::pair<int, ncclGinResourceSharingMode> get_single_lane_qp_mode(const int& sm_idx) {
+    const auto [qp_idx, mode] = get_qp_mode<kNumSMs, kNumQPs, kNumChannelsPerSM, kWithNotifyWarps>(sm_idx, 0);
+    const bool thread_exclusive = mode == NCCL_GIN_RESOURCE_SHARING_CTA and kNcclHasThreadPut;
+    return {qp_idx, thread_exclusive ? NCCL_GIN_RESOURCE_SHARING_THREAD : mode};
+}
+
 // Companion to `get_qp_mode`: within a QP, gives a unique per-channel signal id
 // (position of this channel among all channels sharing the same QP). Uses the same
 // BALANCED CONTIGUOUS partition as `get_qp_mode` (see `qp_mapping_unordered.cuh`), so the id is
@@ -136,6 +167,56 @@ __device__ __forceinline__ int get_per_part_signal_id(
                sm_idx, channel_in_sm_idx) * kNumParts + part_idx;
 }
 
+// The signal half of `nvlink_barrier_wo_local_sync` of comm.cuh, run by one warp. It returns the barrier status
+// that `nvlink_barrier_warp_wait` takes
+// NOTE: keep in sync with comm::nvlink_barrier_wo_local_sync
+template <int kNumRanks>
+__forceinline__ __device__ int nvlink_barrier_warp_signal(
+    const handle::NCCLGin& gin,
+    const layout::WorkspaceLayout& workspace,
+    const int& lane_idx) {
+    const int status = static_cast<int>((*workspace.get_nvl_barrier_counter_ptr()) & 3);
+    const int phase = status & 1, sign = status >> 1;
+    #pragma unroll
+    for (int j = 0; j < math::constexpr_ceil_div(kNumRanks, 32); ++ j) {
+        if (const int i = j * 32 + lane_idx; i < kNumRanks) {
+            const auto dst_ptr =
+                gin.get_sym_ptr<ncclTeamTagLsa>(workspace.get_nvl_barrier_signal_ptr(phase), i);
+            ptx::red_add_rel_sys(dst_ptr, sign ? -1 : 1);
+        }
+    }
+    __syncwarp();
+
+    // Add the phase counter
+    if (lane_idx == 0)
+        atomicAdd(workspace.get_nvl_barrier_counter_ptr(), 1);
+    return status;
+}
+
+// The wait half of `nvlink_barrier_wo_local_sync` of comm.cuh, run by one warp
+// NOTE: keep in sync with comm::nvlink_barrier_wo_local_sync
+template <int kNumRanks, int64_t kNumTimeoutCycles, int kTag>
+__forceinline__ __device__ void nvlink_barrier_warp_wait(
+    const layout::WorkspaceLayout& workspace,
+    const int& rank_idx, const int& lane_idx, const int& status) {
+    const int phase = status & 1, sign = status >> 1;
+    const auto target = sign ? 0 : kNumRanks;
+    timeout_while<kNumTimeoutCycles>(lane_idx == 0, [=](const bool& is_last_check) {
+        const auto signal = ptx::ld_acquire_sys<int>(workspace.get_nvl_barrier_signal_ptr(phase));
+        if (signal == target)
+            return true;
+
+        if (is_last_check) {
+            printf("DeepEP NVLink barrier timeout, tag: %d, nvl: %d, thread: %d, "
+                   "status: %d, signal: %d, phase: %d, target: %d, counter: %llu\n",
+                   kTag, rank_idx, lane_idx, status, signal, phase, target,
+                   *workspace.get_nvl_barrier_counter_ptr());
+        }
+        return false;
+    });
+    __syncwarp();
+}
+
 template <int kNumRanks, int kNumSMs, int kNumThreads, int kNumQPs, int64_t kNumTimeoutCycles,
           typename team_t, int kTag = kDeviceBarrierTag,
           bool kFlushStores = true,
@@ -150,10 +231,7 @@ __forceinline__ __device__ void gin_barrier_wo_local_sync(
 
     // Flush all QPs by all SMs (only needed for release semantics)
     if constexpr (kFlushStores) {
-        for (int i = global_warp_idx; i < num_qps; i += kNumSMs * kNumWarps) {
-            flush_with_timeout<kNumTimeoutCycles>(ncclGin(nccl_dev_comm, i, NCCL_GIN_RESOURCE_SHARING_CTA),
-                                                  ncclCoopWarp());
-        }
+        flush_gin_contexts<kNumSMs * kNumWarps, kNumTimeoutCycles>(nccl_dev_comm, num_qps, global_warp_idx);
 
         // World-team barriers may mix direct NVLink writes with GIN signals, so a system-scope
         // threadfence is required to make the NVLink writes visible before publishing the barrier

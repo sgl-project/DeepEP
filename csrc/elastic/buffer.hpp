@@ -117,7 +117,9 @@ public:
 
         // Workspace is aligned to 2 MB so that it sits cleanly at the front of the GPU segment
         const auto num_workspace_bytes = math::align<int64_t>(
-            layout::WorkspaceLayout::get_num_bytes(), symmetric::kNumAlignmentBytes);
+            elastic::use_unordered_hybrid_kernel() ? layout::WorkspaceLayoutUnordered::get_num_bytes()
+                                                   : layout::WorkspaceLayout::get_num_bytes(),
+            symmetric::kNumAlignmentBytes);
 
         // Create NCCL symmetric memory context
         // Symmetric memory layout: [[[Workspace] GPU buffer] CPU buffer]
@@ -141,6 +143,11 @@ public:
         workspace = this->nccl_context->mapped_window_ptr;
         workspace_layout_wo_expert = std::make_shared<layout::WorkspaceLayout>(
             workspace, nccl_context->num_scaleout_ranks, nccl_context->num_scaleup_ranks, 0);
+        if (elastic::use_unordered_hybrid_kernel())
+            EP_HOST_ASSERT(layout::WorkspaceLayoutUnordered(workspace, nccl_context->num_scaleout_ranks, nccl_context->num_scaleup_ranks, 0)
+                                   .get_dispatch_entry_flag_ptr() ==
+                               math::advance_ptr<int>(workspace, layout::WorkspaceLayout::get_num_bytes()) and
+                           "the unordered dispatch entry flag must follow the workspace layout");
         buffer = static_cast<uint8_t*>(workspace) + num_workspace_bytes;
         CUDA_RUNTIME_CHECK(cudaMemset(workspace, 0, num_workspace_bytes));
 
@@ -230,6 +237,8 @@ public:
     void engram_write(const torch::Tensor& storage, const std::optional<torch::Tensor>& sf) {
         // Ensure previous fetch are finished
         barrier(false, true);
+        if (elastic::use_unordered_hybrid_kernel())
+            create_unordered_gin_dev_comm(*nccl_context);
 
         const auto compute_stream = at::cuda::getCurrentCUDAStream();
 
@@ -310,7 +319,7 @@ public:
 
         // Launch the fetch kernel
         launch_engram_fetch(
-            nccl_context->dev_comm, nccl_context->window,
+            elastic::use_unordered_hybrid_kernel() ? nccl_context->unordered_gin_dev_comm.handle : nccl_context->dev_comm, nccl_context->window,
             math::advance_ptr(buffer, num_gpu_buffer_bytes),
             fetched.data_ptr(),
             indices.data_ptr<int>(),
@@ -332,7 +341,7 @@ public:
             // Wait for all RDMA gets to complete
             launch_engram_fetch_wait(
                 static_cast<ncclGinRequest_t*>(last_gin_requests.data_ptr()),
-                nccl_context->dev_comm,
+                elastic::use_unordered_hybrid_kernel() ? nccl_context->unordered_gin_dev_comm.handle : nccl_context->dev_comm,
                 nccl_context->window,
                 nccl_context->num_scaleout_ranks,
                 nccl_context->num_scaleup_ranks,
@@ -353,6 +362,8 @@ public:
         // PP signals sit after the per-rank barrier signals, which the unordered GIN layout does not provision
         EP_HOST_ASSERT(not nccl_context->use_unordered_hybrid_kernel and
                        "PP send/recv is not supported with EP_HYBRID_KERNEL=unordered");
+        if (elastic::use_unordered_hybrid_kernel())
+            create_unordered_gin_dev_comm(*nccl_context);
         this->prev_rank_idx = (nccl_context->rank_idx + nccl_context->num_ranks - 1) % nccl_context->num_ranks;
         this->next_rank_idx = (nccl_context->rank_idx + 1) % nccl_context->num_ranks;
         this->num_max_pp_tensor_bytes = math::align<int64_t>(num_max_tensor_bytes, 32);
@@ -365,7 +376,7 @@ public:
         EP_HOST_ASSERT(dst_rank_idx == prev_rank_idx or dst_rank_idx == next_rank_idx);
 
         launch_pp_send(
-            nccl_context->dev_comm, nccl_context->window,
+            elastic::use_unordered_hybrid_kernel() ? nccl_context->unordered_gin_dev_comm.handle : nccl_context->dev_comm, nccl_context->window,
             x.data_ptr(), x.nbytes(),
             buffer, workspace,
             nccl_context->rank_idx, dst_rank_idx, nccl_context->num_ranks,
@@ -384,7 +395,7 @@ public:
         EP_HOST_ASSERT(src_rank_idx == prev_rank_idx or src_rank_idx == next_rank_idx);
 
         launch_pp_recv(
-            nccl_context->dev_comm, nccl_context->window,
+            elastic::use_unordered_hybrid_kernel() ? nccl_context->unordered_gin_dev_comm.handle : nccl_context->dev_comm, nccl_context->window,
             x.data_ptr(), x.nbytes(),
             buffer, workspace,
             nccl_context->rank_idx, src_rank_idx, nccl_context->num_ranks,
@@ -913,10 +924,10 @@ public:
                     : kNumDispatchBuffersPerChannel;
                 num_channels_per_sm = std::min<int>(
                     num_channels_per_sm / dispatch_buffers_per_channel, kNumMaxChannelsPerSM);
-                EP_HOST_ASSERT(static_cast<int64_t>(dispatch_buffers_per_channel) * num_channels_per_sm *
-                                       dispatch_token_layout.get_num_bytes<true>() +
-                                   get_num_notify_smem_bytes(nccl_context->num_ranks, num_experts) <=
-                               num_smem_bytes and
+                EP_HOST_ASSERT(dispatch_tma_pool_fits(dispatch_buffers_per_channel, num_channels_per_sm,
+                                                      dispatch_token_layout.get_num_bytes<true>(),
+                                                      get_num_notify_smem_bytes(nccl_context->num_ranks, num_experts),
+                                                      num_smem_bytes) and
                                "dispatch TMA pool exceeds the shared-memory budget");
                 if (not prefer_overlap_with_compute)
                     num_channels_per_sm = std::min<int>(num_channels_per_sm, 4);
@@ -1080,11 +1091,17 @@ public:
 
         UnorderedDispatchExtendedArgs unordered_args = {};
         if (nccl_context->use_unordered_hybrid_kernel) {
+            EP_HOST_ASSERT(num_qps <= nccl_context->num_allocated_qps and "more QPs than GIN contexts were allocated");
+            const auto dispatch_token_layout = get_dispatch_token_layout(hidden, x.element_size(), num_sf_packs, num_topk);
+            const bool forward_double_buffer_fits = dispatch_tma_pool_fits(
+                kNumDispatchBuffersPerChannel, num_channels_per_sm, dispatch_token_layout.get_num_bytes<true>(),
+                get_num_notify_smem_bytes(nccl_context->num_ranks, num_experts), num_smem_bytes);
             unordered_args = {
                 .token_map_at_dispatch = token_map_at_dispatch_ptr,
                 .gin_indexed_signals_cnt = nccl_context->gin_config_unordered.gin_indexed_signals_cnt,
-                .double_buffer_forward = not prefer_overlap_with_compute,
-                .allow_multiple_reduction = allow_multiple_reduction, .do_expand = do_expand};
+                .double_buffer_forward = not prefer_overlap_with_compute or forward_double_buffer_fits,
+                .allow_multiple_reduction = allow_multiple_reduction, .do_expand = do_expand,
+                .debug_checks = get_debug_check_mask()};
         }
 
         // Do dispatch into the buffers (with SM limitation)
@@ -1237,6 +1254,22 @@ public:
 
         // Launch copy kernels with full SMs
         stream_control_before_epilogue(previous_event_before_epilogue);
+        if (nccl_context->use_unordered_hybrid_kernel) {
+            launch_unordered_dispatch_copy_epilogue(
+                buffer, workspace,
+                psum_num_recv_tokens_per_scaleup_rank.data_ptr<int>(), psum_num_recv_tokens_per_expert.data_ptr<int>(),
+                recv_x.data_ptr(), recv_sf_ptr, recv_topk_idx_ptr, recv_topk_weights_ptr,
+                recv_src_metadata.data_ptr<int>(), channel_linked_list_ptr, num_unaligned_recv_tokens_per_expert_ptr,
+                num_recv_tokens, num_max_tokens_per_rank, num_hidden_bytes,
+                num_sf_packs, recv_sf_token_stride, recv_sf_hidden_stride,
+                num_experts, num_topk, expert_alignment,
+                nccl_context->scaleout_rank_idx, nccl_context->scaleup_rank_idx,
+                nccl_context->num_scaleout_ranks, nccl_context->num_scaleup_ranks,
+                jit::device_runtime->get_num_sms(), jit::device_runtime->get_num_smem_bytes(),
+                num_channels, do_expand, cached_mode, do_zero_padding,
+                get_debug_check_mask(), comm_stream);
+        }
+        if (not nccl_context->use_unordered_hybrid_kernel)
         launch_dispatch_copy_epilogue(buffer, workspace,
                                       psum_num_recv_tokens_per_scaleup_rank.data_ptr<int>(),
                                       psum_num_recv_tokens_per_expert.data_ptr<int>(),
@@ -1409,10 +1442,12 @@ public:
 
         UnorderedCombineExtendedArgs unordered_args = {};
         if (nccl_context->use_unordered_hybrid_kernel) {
+            EP_HOST_ASSERT(num_qps <= nccl_context->num_allocated_qps and "more QPs than GIN contexts were allocated");
             unordered_args = {
                 .token_map_at_dispatch = token_map_at_dispatch_ptr,
                 .num_combined_tokens = num_combined_tokens,
-                .num_channels = num_channels};
+                .num_channels = num_channels,
+                .debug_checks = get_debug_check_mask()};
         }
 
         // Push data into remote buffers

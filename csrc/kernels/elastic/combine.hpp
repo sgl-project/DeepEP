@@ -86,6 +86,8 @@ public:
                                     args.num_qps,
                                     args.num_timeout_cycles);
         }
+        if (use_unordered_hybrid_kernel() and args.num_scaleout_ranks > 1)
+            func_name = append_unordered_debug_checks(func_name, args.unordered);
         return fmt::format(R"(
 #include <deep_ep/impls/{}.cuh>
 
@@ -263,6 +265,8 @@ public:
     };
 
     static std::string generate_impl(const Args& args) {
+        if (use_unordered_hybrid_kernel() and args.unordered.has_value())
+            return generate_unordered_combine_reduce_epilogue(args);
         return fmt::format(R"(
 #include <deep_ep/impls/{}>
 
